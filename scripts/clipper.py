@@ -13,6 +13,9 @@ import re
 import math
 import argparse
 import subprocess
+import tempfile
+import shutil
+import atexit
 from pathlib import Path
 
 def run_cmd(cmd, check=True, capture=True, cwd=None):
@@ -369,48 +372,19 @@ def clip_and_format(url, spike, output_path, mode="blur", burn_subs=True, ass_pa
             pass
 
     print(f"[*] Downloading segment {start_s:.1f}s -> {end_s:.1f}s ({spike['duration']:.1f}s)...")
-    downloaded = False
-    try:
-        g_cmd = [
-            "yt-dlp", "-g",
-            "-f", "bv*[height<=1080][ext=mp4]+ba*[language=en]/bv*[height<=1080]+ba*/b[height<=1080]/b",
-            url
-        ]
-        res = run_cmd(g_cmd)
-        urls = [u.strip() for u in res.stdout.strip().splitlines() if u.strip()]
-        if urls:
-            if len(urls) >= 2:
-                v_url, a_url = urls[0], urls[1]
-                ff_cut = [
-                    "ffmpeg", "-y",
-                    "-ss", f"{start_s:.2f}", "-to", f"{end_s:.2f}", "-i", v_url,
-                    "-ss", f"{start_s:.2f}", "-to", f"{end_s:.2f}", "-i", a_url,
-                    "-c", "copy",
-                    raw_video
-                ]
-            else:
-                ff_cut = [
-                    "ffmpeg", "-y",
-                    "-ss", f"{start_s:.2f}", "-to", f"{end_s:.2f}", "-i", urls[0],
-                    "-c", "copy",
-                    raw_video
-                ]
-            run_cmd(ff_cut, capture=False)
-            if os.path.exists(raw_video) and os.path.getsize(raw_video) > 10000:
-                downloaded = True
-    except Exception as e:
-        print(f"[-] Fast stream cut fallback: {e}")
-
-    if not downloaded:
-        dl_cmd = [
+    # Re-encode at the requested boundaries instead of copying from the nearest
+    # keyframe, which can shift the clip and its captions by several seconds.
+    dl_cmd = [
             "yt-dlp",
             "--download-sections", f"*{start_s:.2f}-{end_s:.2f}",
+            "--force-keyframes-at-cuts",
+            "--merge-output-format", "mp4",
             "-f", "bv*[height<=1080][ext=mp4]+ba*[language=en]/bv*[height<=1080]+ba*/b[height<=1080]/b",
             "-o", raw_video,
             "--no-warnings",
             url
-        ]
-        run_cmd(dl_cmd)
+    ]
+    run_cmd(dl_cmd)
 
     if not os.path.exists(raw_video):
         files = list(Path(temp_dir).glob("raw_clip*"))
@@ -443,7 +417,7 @@ def clip_and_format(url, spike, output_path, mode="blur", burn_subs=True, ass_pa
             f"[bg][fg]overlay=(W-w)/2:(H-h)/2{sub_filter}[v]"
         )
     elif mode == "crop":
-        vf = f"[0:v]scale=-1:1920,crop=1080:1920:(in_w-1080)/2:0{sub_filter}[v]"
+        vf = f"[0:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920:(in_w-1080)/2:(in_h-1920)/2{sub_filter}[v]"
     else: # fit
         vf = f"[0:v]scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(1080-iw)/2:(1920-ih)/2:black{sub_filter}[v]"
 
@@ -476,13 +450,26 @@ def main():
     parser.add_argument("--end", type=float, default=None, help="Manual end time override (seconds)")
     args = parser.parse_args()
 
+    if not math.isfinite(args.duration) or not 15 <= args.duration <= 60:
+        parser.error("--duration must be between 15 and 60 seconds")
+    if args.top_n < 1:
+        parser.error("--top-n must be at least 1")
+    if (args.start is None) != (args.end is None):
+        parser.error("--start and --end must be provided together")
+    if args.start is not None and (not math.isfinite(args.start) or not math.isfinite(args.end) or args.start < 0 or args.end <= args.start):
+        parser.error("--start and --end must be finite, with 0 <= start < end")
+
     os.makedirs(args.output_dir, exist_ok=True)
-    temp_dir = os.path.join(args.output_dir, "temp")
-    os.makedirs(temp_dir, exist_ok=True)
+    temp_dir = tempfile.mkdtemp(prefix="shorts-clipper-")
+    atexit.register(shutil.rmtree, temp_dir, ignore_errors=True)
 
     info = get_video_info(args.url)
     title = info.get("title", "clip")
     total_dur = float(info.get("duration", 0))
+    if not math.isfinite(total_dur) or total_dur <= 0:
+        parser.error("video duration is unavailable or invalid")
+    if args.end is not None and args.end > total_dur:
+        parser.error("--end cannot exceed the video duration")
     heatmap = info.get("heatmap") or []
 
     print(f"\n[+] Video: {title}")
@@ -528,7 +515,11 @@ def main():
         if heatmap:
             spikes = find_heatmap_spikes(heatmap, total_dur, clip_duration=args.duration, top_n=args.top_n)
         else:
-            spikes = find_audio_spikes(args.url, total_dur, clip_duration=args.duration, top_n=args.top_n, temp_dir=temp_dir)
+            try:
+                spikes = find_audio_spikes(args.url, total_dur, clip_duration=args.duration, top_n=args.top_n, temp_dir=temp_dir)
+            except Exception as e:
+                print(f"[-] Audio analysis failed: {e}")
+                spikes = []
 
     if not spikes:
         print("[-] Fallback to highlight window from 30% mark.")
@@ -561,7 +552,8 @@ def main():
 
         clip_and_format(args.url, spike, out_path, mode=args.mode, burn_subs=(not args.no_captions), ass_path=clip_ass, temp_dir=temp_dir)
 
-    print("\n[🎉] Done! All YouTube Shorts clips are ready in:", os.path.abspath(args.output_dir))
+    print("\n[??] Done! All YouTube Shorts clips are ready in:", os.path.abspath(args.output_dir))
 
 if __name__ == "__main__":
     main()
+
